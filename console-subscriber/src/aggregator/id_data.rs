@@ -38,6 +38,11 @@ impl<T: Unsent> IdData<T> {
         })
     }
 
+    /// Clears the unsent flag of every entry.
+    pub(crate) fn mark_all_sent(&mut self) {
+        self.since_last_update().for_each(drop);
+    }
+
     pub(crate) fn all(&self) -> impl Iterator<Item = (&Id, &T)> {
         self.data.iter()
     }

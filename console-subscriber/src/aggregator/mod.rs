@@ -18,8 +18,10 @@ use crate::{
     ToProto, WatchRequest,
 };
 
+mod chunk;
 mod id_data;
 mod shrink;
+use self::chunk::split_update;
 use self::id_data::{IdData, Include};
 use self::shrink::{ShrinkMap, ShrinkVec};
 
@@ -44,6 +46,10 @@ pub struct Aggregator {
 
     /// How long to keep task data after a task has completed.
     retention: Duration,
+
+    /// The largest message a client accepts. The initial state is split up
+    /// when it does not fit.
+    max_message_size: usize,
 
     /// Shared state, including a `Notify` that triggers a flush when the event
     /// buffer is approaching capacity.
@@ -148,6 +154,7 @@ impl Aggregator {
             rpcs,
             publish_interval: builder.publish_interval,
             retention: builder.retention,
+            max_message_size: MAX_MESSAGE_SIZE,
             events,
             watchers: Default::default(),
             details_watchers: Default::default(),
@@ -289,6 +296,13 @@ impl Aggregator {
         tracing::debug!("new instrument subscription");
         let now = Instant::now();
 
+        // With no other client watching, everything that has not been sent yet
+        // is about to go out as part of the initial state below. Mark it as
+        // sent, otherwise the first regular update repeats all of it.
+        if self.watchers.is_empty() {
+            self.mark_all_sent();
+        }
+
         let update = loop {
             let update = proto::instrument::Update {
                 task_update: Some(self.task_update(Include::All)),
@@ -300,9 +314,9 @@ impl Aggregator {
                 }),
             };
             let message_size = update.encoded_len();
-            if message_size < MAX_MESSAGE_SIZE {
+            if message_size < self.max_message_size {
                 // normal case
-                break Some(update);
+                break update;
             }
             // If the grpc message is bigger than tokio-console will accept, throw away the oldest
             // inactive data and try again
@@ -311,33 +325,43 @@ impl Aggregator {
             tracing::debug!(
                 retention = ?self.retention,
                 message_size,
-                max_message_size = MAX_MESSAGE_SIZE,
+                max_message_size = self.max_message_size,
                 "Message too big, reduced retention",
             );
 
             if self.retention <= self.publish_interval {
                 self.retention = self.publish_interval;
-                break None;
+                // Retention only applies to entities that have completed, so
+                // there is nothing more to drop. Send the rest in pieces.
+                break update;
             }
         };
 
-        match update {
-            // Send the initial state
-            Some(update) => {
-                if !subscription.update(&update) {
-                    // If sending the initial update fails, the subscription is already dead,
-                    // so don't add it to `watchers`.
-                    return;
-                }
-            }
-            // User will only get updates.
-            None => tracing::error!(
-                min_retention = ?self.publish_interval,
-                "Message too big. Start with smaller retention.",
-            ),
+        let pieces = split_update(update, self.max_message_size);
+        if pieces.len() > 1 {
+            tracing::warn!(
+                pieces = pieces.len(),
+                max_message_size = self.max_message_size,
+                "Initial state is too big for one message, sending it in pieces",
+            );
+        }
+        // If sending the initial state fails, the subscription is already
+        // dead, so don't add it to `watchers`.
+        if !pieces.iter().all(|piece| subscription.update(piece)) {
+            return;
         }
 
         self.watchers.push(subscription);
+    }
+
+    /// Marks everything the aggregator holds as already sent to clients.
+    fn mark_all_sent(&mut self) {
+        self.tasks.mark_all_sent();
+        self.task_stats.mark_all_sent();
+        self.resources.mark_all_sent();
+        self.resource_stats.mark_all_sent();
+        self.async_ops.mark_all_sent();
+        self.async_op_stats.mark_all_sent();
     }
 
     fn task_update(&mut self, include: Include) -> proto::tasks::TaskUpdate {
@@ -722,5 +746,148 @@ impl Unsent for AsyncOp {
 
     fn is_unsent(&self) -> bool {
         self.is_dirty.load(Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_core::{
+        callsite::{Callsite, Identifier},
+        field::FieldSet,
+        metadata::Kind,
+        subscriber::Interest,
+        Level,
+    };
+
+    struct TestCallsite;
+    static CALLSITE: TestCallsite = TestCallsite;
+    static METADATA: Metadata<'static> = Metadata::new(
+        "runtime.spawn",
+        "tokio::task",
+        Level::TRACE,
+        None,
+        None,
+        None,
+        FieldSet::new(&[], Identifier(&CALLSITE)),
+        Kind::SPAN,
+    );
+
+    impl Callsite for TestCallsite {
+        fn set_interest(&self, _: Interest) {}
+        fn metadata(&self) -> &Metadata<'_> {
+            &METADATA
+        }
+    }
+
+    fn aggregator(max_message_size: usize) -> Aggregator {
+        let (_, events) = mpsc::channel(1);
+        let (_, rpcs) = mpsc::channel(1);
+        let mut aggregator = Aggregator::new(
+            events,
+            rpcs,
+            &crate::Builder::default(),
+            Arc::new(Shared::default()),
+            stats::TimeAnchor::new(),
+        );
+        aggregator.max_message_size = max_message_size;
+        aggregator
+    }
+
+    /// Adds a task that is still running and so can never be dropped by the
+    /// retention.
+    fn spawn_task(aggregator: &mut Aggregator, n: u64) {
+        let id = Id::from_u64(n);
+        aggregator.tasks.insert(
+            id.clone(),
+            Task {
+                id: id.clone(),
+                is_dirty: AtomicBool::new(true),
+                metadata: &METADATA,
+                fields: vec![proto::Field {
+                    name: Some(proto::field::Name::StrName("task.name".into())),
+                    value: Some(proto::field::Value::StrVal(format!("task-{n}"))),
+                    metadata_id: None,
+                }],
+                location: None,
+            },
+        );
+        aggregator.task_stats.insert(
+            id,
+            Arc::new(stats::TaskStats::new(
+                crate::Builder::default().poll_duration_max.as_nanos() as u64,
+                crate::Builder::default().poll_duration_max.as_nanos() as u64,
+                Instant::now(),
+            )),
+        );
+    }
+
+    fn received(
+        rx: &mut mpsc::Receiver<Result<proto::instrument::Update, tonic::Status>>,
+    ) -> Vec<proto::instrument::Update> {
+        let mut updates = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            updates.push(update.unwrap());
+        }
+        updates
+    }
+
+    fn task_ids(updates: &[proto::instrument::Update]) -> Vec<u64> {
+        let mut ids: Vec<u64> = updates
+            .iter()
+            .flat_map(|u| u.task_update.iter())
+            .flat_map(|t| t.new_tasks.iter())
+            .map(|t| t.id.as_ref().unwrap().id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[tokio::test]
+    async fn initial_state_larger_than_a_message_is_sent_in_pieces() {
+        const TASKS: u64 = 300;
+        const MAX: usize = 16 * 1024;
+
+        let mut aggregator = aggregator(MAX);
+        for n in 1..=TASKS {
+            spawn_task(&mut aggregator, n);
+        }
+
+        let (tx, mut rx) = mpsc::channel(1024);
+        aggregator.add_instrument_subscription(Watch(tx));
+
+        let initial = received(&mut rx);
+        assert!(initial.len() > 1, "expected several pieces");
+        for piece in &initial {
+            assert!(piece.encoded_len() <= MAX);
+        }
+        assert_eq!(task_ids(&initial), (1..=TASKS).collect::<Vec<_>>());
+        for piece in &initial {
+            let tasks = piece.task_update.as_ref().unwrap();
+            assert_eq!(tasks.new_tasks.len(), tasks.stats_update.len());
+        }
+        assert_eq!(aggregator.watchers.len(), 1);
+
+        // Everything has been sent, so the next regular update must not
+        // repeat it.
+        aggregator.publish();
+        let next = received(&mut rx);
+        assert_eq!(next.len(), 1);
+        assert!(task_ids(&next).is_empty());
+    }
+
+    #[tokio::test]
+    async fn initial_state_that_fits_is_one_message() {
+        let mut aggregator = aggregator(MAX_MESSAGE_SIZE);
+        for n in 1..=3 {
+            spawn_task(&mut aggregator, n);
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        aggregator.add_instrument_subscription(Watch(tx));
+
+        let initial = received(&mut rx);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(task_ids(&initial), vec![1, 2, 3]);
     }
 }
