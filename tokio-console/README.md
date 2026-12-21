@@ -128,7 +128,8 @@ Tasks are displayed in a table.
 * `Warn` - The number of warnings active for the task.
 * `ID` - The ID of the task. This is the same as the value returned by the unstable [`tokio::task::Id`](https://docs.rs/tokio/latest/tokio/task/struct.Id.html) API (see documentation for details).
 * `State` - The state of the task.
-  * `RUNNING`/▶ - Task is currently being polled.
+  * `RUNNING`/▶ - Task is currently being polled. Displayed as `BUSY` when the
+    terminal does not support UTF-8.
   * `IDLE`/⏸ - Task is waiting on some resource.
   * `SCHED`/⏫ - Task is scheduled (it has been woken but not yet polled).
   * `DONE`/⏹ - Task has completed.
@@ -138,12 +139,14 @@ Tasks are displayed in a table.
 * `Sched` - Total duration for which the task has been scheduled to be polled by the runtime.
 * `Idle` - Total duration for which the task has been idle (waiting to be woken).
 * `Polls` - Number of times the task has been polled.
-* `Target` - The target of the span used to record the task.
-  * `tokio::task` - Async task.
-  * `tokio::task::blocking` - A blocking task (created with [tokio::task::spawn_blocking](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)).
+* `Kind` - The kind of task, from the `kind` field on the task span.
+  * `task` - Async task.
+  * `blocking` - A blocking task (created with [tokio::task::spawn_blocking](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)).
+  * `block_on` - The task driving a `Runtime::block_on` call.
+  * `local` - A task spawned on a [`LocalSet`](https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html).
 * `Location` - The source code location where the task was spawned from.
 * `Fields` - Additional fields on the task span.
-  * `kind` - may be `task` (for async tasks) or `blocking` (for blocking tasks).
+  * `target` - The target of the span used to record the task.
   * `fn` - function signature for blocking tasks. Async tasks don't record this field, as it is generally very large when using `async`/`await`.
 
 Using the <kbd>&#8593;</kbd> and <kbd>&#8595;</kbd> arrow keys, an individual task can be highlighted.
@@ -158,6 +161,28 @@ This view shows details about a specific task:
 
 The task details view includes percentiles and a visual histogram of the polling (busy) times
 and scheduled times.
+
+The view is made up of the following sections:
+
+* `Task` - An overview of the task: its `ID` and state, its `Name` (if set), its
+  `Target`, its spawn `Location`, the `Total Time` it has been alive, and the
+  `Busy`, `Scheduled` and `Idle` durations, each with its share of the total.
+* `Waker` - Waker statistics for the task.
+  * `Current wakers` - The number of wakers that currently exist for the task.
+  * `Clones` - The number of times the task's waker has been cloned.
+  * `Drops` - The number of times the task's waker has been dropped.
+  * `Woken` - The number of times the task has been woken.
+  * `Last woken` - How long ago the task was last woken.
+  * `Self Wakes` - The number of times the task woke itself, and the percentage
+    of all wakes this represents. Excessive self-wakes can starve a runtime, so
+    this is worth looking at when a task is busy for a long time.
+* `Poll Times Percentiles` / `Poll Times Histogram` - The distribution of the
+  time taken by each poll of the task.
+* `Sched Times Percentiles` / `Scheduled Times Histogram` - The distribution of
+  the time the task spent scheduled (woken, but waiting to be polled).
+* `Fields` - The fields recorded on the task span, including the `target` of the
+  span and, for blocking tasks, the `fn` signature.
+* `Warnings` - The warnings active for this task, if there are any.
 
 Pressing the <kbd>escape</kbd> key returns to the task list.
 
@@ -200,7 +225,18 @@ a large number of tasks, such as this private `tokio::sync::batch_semaphore::Sem
 
 ![resource details --- semaphore](https://raw.githubusercontent.com/tokio-rs/console/main/assets/tokio-console-0.1.13/resource_details_semaphore.png)
 
-The resource details view includes a table of async ops belonging to the resource.
+The top of the view shows the details of the resource itself:
+
+* `ID` - The display ID of the resource.
+* `Parent ID` - The display ID of the parent resource, if there is one.
+* `Kind` - The resource kind, as described for the resource list.
+* `Target` - The module path of the resource type.
+* `Type` - The concrete type of the resource, followed by its visibility
+  (`INT`/🔒 or `PUB`/✅), as described for the resource list.
+* `Location` - The source code location where the resource was created.
+* `Attributes` - The attributes recorded on the resource span.
+
+Below that, the resource details view includes a table of async ops belonging to the resource.
 
 * `ID` - The ID of the async op. This is a display ID similar to those recorded for resources.
 * `Parent` - The ID of the parent async op, if it exists.
